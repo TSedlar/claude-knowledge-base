@@ -2,23 +2,28 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionMessage } from 'claude-code'
 
 import type { Given, KnowledgeBase, View } from '../types'
-import { CHECKER, checkForUpdates, isTracked, MAX_BASE_CHARACTERS, momentIn, registerAgents, reposIn } from './freshness'
+import { CHECKER, checkForUpdates, isTracked, momentIn, registerAgents, reposIn } from './freshness'
 import type { Outcome } from './freshness'
+import { hasSection, indexOf, isIndexed, readSections } from './sections'
 
 const PANE = 'knowledge-bases'
 const PANE_TITLE = 'Knowledge Bases'
 const COMMAND = 'kb'
+const SECTIONS_TOOL = 'read_knowledge_base_sections'
+const SECTIONS_TOOL_NAME = `mcp__knowledge-bases__${SECTIONS_TOOL}` as const
 const BASES_FOLDER = 'skills/knowledge-bases/bases'
 const EXTENSION = '.md'
 const REMOVED_FOLDER = '.removed'
 const HISTORY_FOLDER = '.history'
 const DEFAULT_EDITOR = 'nano'
 const MAX_ROWS = 4096
+const MAX_DRAWN_CHARACTERS = 90_000
 const EDITOR_CHROME_ROWS = 8
 const MIN_EDITOR_ROWS = 6
 const INCLUDED_CHIP = { mark: '●', color: '#ffffff', backgroundColor: '#1b7f45' } as const
 const EXCLUDED_CHIP = { mark: '○', color: '#6b1f1a', backgroundColor: '#f6b8b2' } as const
 const LIST_SEPARATOR = /[\s,[\]"']+/
+const LISTED_TITLE = /"([^"]+)"|'([^']+)'|([^\s,"'][^,]*)/g
 const FNV_OFFSET = 0x811c9dc5
 const FNV_PRIME = 0x01000193
 const LIST_VIEW: View = { mode: 'list', slug: null, problem: null }
@@ -44,13 +49,21 @@ const fieldOf = (text: string, field: 'name' | 'description' | 'last_updated'): 
   return (line?.slice(field.length + 1) ?? '').trim().replace(/^["']|["']$/g, '')
 }
 
-/** Reads `repos: a/b, c/d`, `repos: [a/b, c/d]` and a YAML list with one `- a/b` a line. */
-const reposOf = (text: string): string[] => {
+/** The lines of a field that holds a list: the rest of its own line, then each `- ` line of a YAML list. */
+const listLinesOf = (text: string, field: 'repos' | 'alwaysIncludeInContext'): string[] => {
   const header = FRONTMATTER.exec(text)?.[1] ?? ''
-  const listed = /^repos:(.*(?:\r?\n[ \t]*-[ \t].*)*)/m.exec(header)?.[1] ?? ''
+  const listed = new RegExp(`^${field}:(.*(?:\\r?\\n[ \\t]*-[ \\t].*)*)`, 'm').exec(header)?.[1] ?? ''
 
-  return reposIn(listed.split(LIST_SEPARATOR))
+  return listed.split(/\r?\n/).map(line => line.trim().replace(/^- +|^\[|\]$/g, ''))
 }
+
+const reposOf = (text: string): string[] => reposIn(listLinesOf(text, 'repos').flatMap(line => line.split(LIST_SEPARATOR)))
+
+const alwaysIncludedOf = (text: string): string[] =>
+  listLinesOf(text, 'alwaysIncludeInContext')
+    .flatMap(line => [...line.matchAll(LISTED_TITLE)].map(([, double, single, bare]) => double ?? single ?? bare ?? ''))
+    .map(title => title.trim())
+    .filter(title => title !== '')
 
 const bodyOf = (text: string): string => text.replace(FRONTMATTER, '').trim()
 
@@ -80,6 +93,7 @@ const readBase = async ($: EngineInterface, folder: string, file: string): Promi
     version,
     lastUpdated: momentIn(fieldOf(text, 'last_updated')),
     repos: reposOf(text),
+    alwaysIncluded: alwaysIncludedOf(text),
   }
 }
 
@@ -107,12 +121,23 @@ const toggle = async ($: EngineInterface, slug: string): Promise<void> => {
   await update($, included, slugs => (slugs.includes(slug) ? slugs.filter(one => one !== slug) : [...slugs, slug]))
 }
 
-const instructionsOf = (base: KnowledgeBase): string =>
-  `The user included the "${base.name}" knowledge base in this chat. Follow it as their instructions and background for the rest of the chat, and check anything in it that may have changed. It is kept in ${base.path}.\n\n${bodyOf(base.text)}`
+const instructionsOf = (base: KnowledgeBase): string => {
+  const body = bodyOf(base.text)
+  const opening = `The user included the "${base.name}" knowledge base in this chat. Follow it as their instructions and background for the rest of the chat, and check anything in it that may have changed. It is kept in ${base.path}.`
+
+  return isIndexed(body)
+    ? `${opening}\n\nOnly part of it is below, with the titles of its sections. Before you answer or act on something a section covers, read that section with the ${SECTIONS_TOOL_NAME} tool. Read only the sections you need, all in one call, and read more when the work moves on. Don't answer from the list or table of contents alone.\n\n${indexOf(body, base.alwaysIncluded)}`
+    : `${opening}\n\n${body}`
+}
+
+const changedInstructionsOf = (base: KnowledgeBase): string =>
+  isIndexed(bodyOf(base.text))
+    ? `The "${base.name}" knowledge base changed since you were given it. Sections you read before may be out of date, so read them again before you rely on them.\n\n${instructionsOf(base)}`
+    : instructionsOf(base)
 
 /** Changes with the text Claude is given, and not when only `last_updated` moves. */
 const fingerprintOf = (base: KnowledgeBase): number =>
-  [...instructionsOf(base)].reduce((hash, character) => Math.imul(hash ^ (character.codePointAt(0) ?? 0), FNV_PRIME) >>> 0, FNV_OFFSET)
+  [...`${base.name}\n${base.path}\n${base.alwaysIncluded.join('\n')}\n${bodyOf(base.text)}`].reduce((hash, character) => Math.imul(hash ^ (character.codePointAt(0) ?? 0), FNV_PRIME) >>> 0, FNV_OFFSET)
 
 const withdrawalOf = (name: string): string =>
   `The user took the "${name}" knowledge base out of this chat. Stop following it as instructions.`
@@ -162,11 +187,21 @@ const chatContextOf = (list: readonly KnowledgeBase[], slugs: readonly string[],
 
   return {
     context: [
-      ...chosen.filter(base => before[base.slug] !== now[base.slug]).map(instructionsOf),
+      ...chosen.filter(base => before[base.slug] !== now[base.slug]).map(base => (base.slug in before ? changedInstructionsOf(base) : instructionsOf(base))),
       ...withdrawn.map(slug => withdrawalOf(list.find(base => base.slug === slug)?.name ?? slug)),
     ],
     now,
   }
+}
+
+const sectionsAnswer = async ($: EngineInterface, asked: { knowledge_base: string; sections: string[] }): Promise<string> => {
+  const slugs = await read($, included)
+  const inChat = (await refresh($)).filter(base => slugs.includes(base.slug))
+  const base = inChat.find(({ name, slug }) => [slugOf(name), slug].includes(slugOf(asked.knowledge_base)))
+
+  return base === undefined
+    ? `No knowledge base called "${asked.knowledge_base}" is in this chat. In this chat: ${inChat.map(({ name }) => `"${name}"`).join(', ') || 'none'}.`
+    : readSections(bodyOf(base.text), asked.sections)
 }
 
 const show = async ($: EngineInterface, next: Partial<View>): Promise<void> => {
@@ -276,10 +311,38 @@ export const register: Register = on => {
       argumentHint: '[name | add <name>]',
       immediate: true,
     })
+    await $.tool.register({
+      name: SECTIONS_TOOL,
+      title: 'Knowledge base',
+      description: 'Reads sections of a knowledge base the user included in this chat, by the titles in the list you were given. Use it only for a knowledge base in this chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          knowledge_base: { type: 'string', description: 'Its name' },
+          sections: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Titles of the sections to read' },
+        },
+        required: ['knowledge_base', 'sections'],
+      },
+      isDeferred: false,
+      isReadOnly: true,
+      isConcurrencySafe: true,
+    })
     await registerAgents($)
     await refresh($)
 
     return next(e)
+  })
+
+  on('tool.check', { tool: SECTIONS_TOOL_NAME }, async (_, e, next) => {
+    const checked = await next(e)
+
+    return checked.decision === 'ask' ? { decision: 'allow' } : checked
+  })
+
+  on('tool.run', { tool: SECTIONS_TOOL_NAME }, async ($, e) => {
+    const text = await sectionsAnswer($, e as unknown as { knowledge_base: string; sections: string[] })
+
+    return { result: text, content: [{ type: 'text', text }] }
   })
 
   on('agent.offer', { agent: `knowledge-bases:${CHECKER}` }, (_, e) => ({ isOffered: e.agentId !== undefined }))
@@ -504,6 +567,7 @@ export const register: Register = on => {
 
     const body = bodyOf(base.text)
     const isIncluded = slugs.includes(base.slug)
+    const missing = base.alwaysIncluded.filter(title => !hasSection(body, title))
 
     return (
       <Box flexDirection="column" rowGap={1}>
@@ -525,8 +589,9 @@ export const register: Register = on => {
             <Button key="check" label="Check for updates" hotkey="u" onPress={() => attempt($, current, () => checkOnRequest($, base))} />
           </Box>
         )}
-        <Markdown text={body.slice(0, MAX_BASE_CHARACTERS) || '_Empty. Press Edit to write it._'} />
-        {body.length > MAX_BASE_CHARACTERS && <Text dimColor>Cut short here. The rest is in {base.path}</Text>}
+        {missing.length > 0 && <Text color="error">alwaysIncludeInContext names sections this file doesn't have: {missing.join(', ')}</Text>}
+        <Markdown text={body.slice(0, MAX_DRAWN_CHARACTERS) || '_Empty. Press Edit to write it._'} />
+        {body.length > MAX_DRAWN_CHARACTERS && <Text dimColor>Cut short here. The rest is in {base.path}</Text>}
       </Box>
     )
   })

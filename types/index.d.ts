@@ -9,6 +9,8 @@ export type KnowledgeBase = {
   lastUpdated: string | null
   /** The GitHub repositories it describes, as `owner/name`. */
   repos: string[]
+  /** Titles of the sections a chat is given in full from the start. */
+  alwaysIncluded: string[]
 }
 
 export type View = {

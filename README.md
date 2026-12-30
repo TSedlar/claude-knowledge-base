@@ -6,7 +6,7 @@ Keep what Claude should know about each project in Markdown files, and choose wh
 
 A row above the composer shows each knowledge base:
 
-- **Green ●**: included in this chat. Claude gets it as instructions with your next message.
+- **Green ●**: included in this chat. With your next message, Claude gets its table of contents, then reads the sections it needs.
 - **Light red ○**: not included.
 
 Click one to include it or take it out. You can include several.
@@ -51,7 +51,42 @@ Open one to read it, include it, edit it or remove it:
 
 ![Editing a knowledge base in the pane](docs/images/edit.png)
 
-An included knowledge base is sent once per chat. It is sent again when its file changes, and after the chat is compacted or cleared. When you take one out, Claude is told to stop following it.
+## What Claude gets
+
+A long knowledge base is not put in the chat whole. Claude first gets:
+
+- the text above the first `##` heading
+- the sections you name in `alwaysIncludeInContext`, in full
+- the titles of the other `##` sections
+
+It then reads the sections it needs with the `read_knowledge_base_sections` tool. That tool only reads knowledge bases in this chat, so it doesn't ask for permission.
+
+The best section to always include is a table of contents that says which section to read for what:
+
+```markdown
+---
+name: New Platform
+alwaysIncludeInContext: [Table of contents]
+---
+
+# New Platform
+
+## Table of contents
+
+| For | Read |
+| --- | --- |
+| Creating or changing an order | Orders |
+| Invoices, refunds, tax | Billing |
+
+## Orders
+...
+```
+
+- Name sections by their `##` title, or how it starts. Put quotes around a title that has a comma in it.
+- Without `alwaysIncludeInContext`, Claude gets a list the mod makes: each title, its first line and its topics.
+- A knowledge base under 6,000 characters, or with fewer than two sections, is sent whole.
+
+This is sent once per chat. It is sent again when the file changes, and after the chat is compacted or cleared. When you take a knowledge base out, Claude is told to stop following it.
 
 ## Keep them up to date
 
@@ -83,6 +118,7 @@ Each knowledge base is one file in `~/.claude/skills/knowledge-bases/bases/` (or
 ---
 name: New Platform
 description: What this covers, and when to read it
+alwaysIncludeInContext: [Table of contents]
 last_updated: 2026-12-30T18:00:00Z
 repos: acme/new-platform
 ---
@@ -91,10 +127,10 @@ repos: acme/new-platform
 ```
 
 - You can edit the files in any editor.
-- `last_updated` and `repos` are optional.
+- `alwaysIncludeInContext`, `last_updated` and `repos` are optional.
 - Removing one moves it to `bases/.removed/`.
 - Your knowledge bases stay on your computer. This repository holds only the mod.
-- Don't put passwords or tokens in them: an included file is sent to Claude in full.
+- Don't put passwords or tokens in them: Claude can read all of an included file.
 
 ## Develop
 

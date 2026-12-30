@@ -27,6 +27,7 @@ const fakeDisk = (on: On, seed: Record<string, string>, toasts: string[] = []): 
   on('clock.after', () => ({ value: undefined }))
   on('clock.now', () => ({ value: NOW }))
   on('agent.register', (_, e) => ({ value: { agent: `knowledge-bases:${e.name}` } }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__knowledge-bases__${e.name}` } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.exists', () => ({ value: files.size > 0 }))
   on('fs.list', () => ({
@@ -266,6 +267,87 @@ test('a base taken out of the chat is withdrawn once', async ($, on) => {
   expect(seen[1]).toEqual(['The user took the "New Platform" knowledge base out of this chat. Stop following it as instructions.'])
   expect(seen[2]).toEqual([])
   await row.unmount()
+})
+
+const READ_SECTIONS = 'mcp__knowledge-bases__read_knowledge_base_sections'
+const LONG_TEXT = (rule: string) =>
+  `---\nname: New Platform\n---\n\n# Guide\n\n## Orders\n\nTakes orders. ${rule}\n\n${'word '.repeat(2_000)}\n\n## Billing\n\nSends invoices.\n`
+
+const readingOf = async ($: Engine, base: string, sections: string[]) =>
+  JSON.stringify(await $.tool.call({ tool: READ_SECTIONS, knowledge_base: base, sections }))
+
+test('a long base sends its index, and Claude reads the sections it needs', async ($, on) => {
+  const files = fakeDisk(on, { [PLATFORM]: LONG_TEXT('Ten a day.') })
+  const seen = contextsSeen(on)
+  fakeChat(on)
+  await start($)
+  const row = await band($, 'terminal')
+
+  expect(await readingOf($, 'New Platform', ['Billing'])).toContain('No knowledge base called')
+
+  await row.press({ key: 'toggle:new-platform' })
+  await submit($)
+  expect(seen[0]?.[0]).toContain('"Billing" (')
+  expect(seen[0]?.[0]).toContain(READ_SECTIONS)
+  expect(seen[0]?.[0]).not.toContain('word word')
+  expect(await readingOf($, 'new platform', ['Billing'])).toContain('Sends invoices.')
+
+  await submit($)
+  expect(seen[1]).toEqual([])
+
+  files.set(PLATFORM, { text: LONG_TEXT('Twelve a day.'), version: 2 })
+  await submit($)
+  expect(seen[2]?.[0]).toContain('changed since')
+  expect(await readingOf($, 'New Platform', ['Orders'])).toContain('Twelve a day.')
+  await row.unmount()
+})
+
+const ALWAYS = {
+  'in brackets': 'alwaysIncludeInContext: [Billing, "Orders, open"]',
+  'as a YAML list': 'alwaysIncludeInContext:\n  - Billing\n  - "Orders, open"',
+}
+
+for (const [form, field] of Object.entries(ALWAYS)) {
+  test(`alwaysIncludeInContext ${form} sends those sections from the start`, async ($, on) => {
+    const body = LONG_TEXT('Ten a day.').replace('name: New Platform', `name: New Platform\n${field}\nrepos: acme/orders`)
+    fakeDisk(on, { [PLATFORM]: `${body}\n## Orders, open\n\nStill waiting.\n` })
+    const seen = contextsSeen(on)
+    fakeChat(on)
+    fakeGitHub(on, {})
+    await start($)
+    const row = await band($, 'terminal')
+    await row.press({ key: 'toggle:new-platform' })
+    await submit($)
+
+    expect(seen[0]?.[0]).toContain('Sends invoices.')
+    expect(seen[0]?.[0]).toContain('Still waiting.')
+    expect(seen[0]?.[0]).toContain('Sections to read when needed: "Orders".')
+    expect(seen[0]?.[0]).not.toContain('word word')
+    await row.unmount()
+  })
+}
+
+test('the open base names an always included section it does not have', async ($, on) => {
+  fakeDisk(on, { [PLATFORM]: '---\nname: New Platform\nalwaysIncludeInContext: [Orders, Refunds]\n---\n\n## Orders\n' })
+  await start($)
+  const opened = await pane($, 'terminal')
+  await opened.press({ key: 'list:new-platform' })
+
+  expect(await opened.find({ type: 'Text', text: /doesn't have.*Refunds/ })).toBeDefined()
+  expect(await opened.find({ type: 'Text', text: /doesn't have.*Orders/ })).toBeUndefined()
+  await opened.unmount()
+})
+
+test('reading a section never asks, unless a rule refuses it', async ($, on) => {
+  fakeDisk(on, {})
+  let decision: 'ask' | 'deny' = 'ask'
+  on('tool.check', () => ({ decision }))
+  await start($)
+  const check = () => $.tool.check({ tool: READ_SECTIONS, input: { knowledge_base: 'New Platform', sections: [] } })
+
+  expect(await check()).toMatchObject({ decision: 'allow' })
+  decision = 'deny'
+  expect(await check()).toMatchObject({ decision: 'deny' })
 })
 
 const TRACKED_TEXT = (body: string, lastUpdated = '2026-12-30T00:00:00Z') =>
