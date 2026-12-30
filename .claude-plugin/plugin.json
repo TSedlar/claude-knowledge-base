@@ -1,6 +1,6 @@
 {
   "name": "knowledge-bases",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Markdown knowledge bases above the composer: include them in a chat as instructions, and add, edit or remove them.",
   "types": "./types/index.d.ts"
 }

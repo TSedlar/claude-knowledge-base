@@ -147,6 +147,22 @@ const submit = ($: Engine, text = 'hello') => $.prompt.submit({ text, wait: fals
 
 const TRANSCRIPT = [{ role: 'user' as const, text: 'hello', toolUses: [] }]
 
+const fakeChat = (on: On, rows: string[] = []): { rows: string[] } => {
+  const chat = { rows }
+
+  on('session.messages', (_, e) => {
+    if (e.after !== undefined && !chat.rows.includes(e.after)) {
+      return { value: { deny: 'no such row' } }
+    }
+
+    const listed = e.last === undefined ? chat.rows : chat.rows.slice(-e.last)
+
+    return { value: listed.map(uuid => ({ role: 'user' as const, text: '', toolUses: [], uuid })) }
+  })
+
+  return chat
+}
+
 const contextsSeen = (on: On): string[][] => {
   const seen: string[][] = []
 
@@ -180,6 +196,7 @@ for (const surface of SURFACES) {
 test('every included base goes to Claude once, and again after an edit or a compaction', async ($, on) => {
   const files = fakeDisk(on, { [PLATFORM]: PLATFORM_TEXT, [DATA_CENTER]: DATA_CENTER_TEXT })
   const seen = contextsSeen(on)
+  fakeChat(on)
   on('session.compact', (_, e) => ({ messages: e.messages }))
   await start($)
   const row = await band($, 'terminal')
@@ -207,9 +224,30 @@ test('every included base goes to Claude once, and again after an edit or a comp
   await row.unmount()
 })
 
+test('a compaction the mod never hears about still sends every included base again', async ($, on) => {
+  fakeDisk(on, { [PLATFORM]: PLATFORM_TEXT })
+  const seen = contextsSeen(on)
+  const chat = fakeChat(on, ['first', 'second'])
+  await start($)
+  const row = await band($, 'terminal')
+
+  await row.press({ key: 'toggle:new-platform' })
+  await submit($)
+  chat.rows = [...chat.rows, 'third']
+  await submit($)
+  expect(seen.map(one => one.length)).toEqual([1, 0])
+
+  chat.rows = ['summary']
+  await submit($)
+  await submit($)
+  expect(seen.map(one => one.length)).toEqual([1, 0, 1, 0])
+  await row.unmount()
+})
+
 test('a base taken out of the chat is withdrawn once', async ($, on) => {
   fakeDisk(on, { [PLATFORM]: PLATFORM_TEXT })
   const seen = contextsSeen(on)
+  fakeChat(on)
   await start($)
   const row = await band($, 'terminal')
 

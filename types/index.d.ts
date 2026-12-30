@@ -18,6 +18,6 @@ export type Given = Record<string, number>
 
 declare module 'claude-code' {
   interface PluginState {
-    'knowledge-bases': { bases: Shaped<KnowledgeBase[]>; view: Shaped<View>; included: Shaped<string[]>; given: Shaped<Given> }
+    'knowledge-bases': { bases: Shaped<KnowledgeBase[]>; view: Shaped<View>; included: Shaped<string[]>; given: Shaped<Given>; givenAfter: Shaped<string | null> }
   }
 }

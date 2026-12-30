@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, SessionMessage } from 'claude-code'
 
 import type { Given, KnowledgeBase, View } from '../types'
 
@@ -11,6 +11,7 @@ const EXTENSION = '.md'
 const REMOVED_FOLDER = '.removed'
 const DEFAULT_EDITOR = 'nano'
 const MAX_DRAWN_CHARACTERS = 90_000
+const MAX_ROWS = 4096
 const EDITOR_CHROME_ROWS = 8
 const MIN_EDITOR_ROWS = 6
 const INCLUDED_CHIP = { mark: '●', color: '#ffffff', backgroundColor: '#1b7f45' } as const
@@ -21,6 +22,7 @@ const bases = atom({ plugin: 'knowledge-bases', key: 'bases' } as const, [], { s
 const view = atom({ plugin: 'knowledge-bases', key: 'view' } as const, LIST_VIEW, { shape: 'view-1' })
 const included = atom({ plugin: 'knowledge-bases', key: 'included' } as const, [], { shape: 'included-1' })
 const given = atom({ plugin: 'knowledge-bases', key: 'given' } as const, {}, { shape: 'given-1' })
+const givenAfter = atom({ plugin: 'knowledge-bases', key: 'givenAfter' } as const, null, { shape: 'given-after-1' })
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/
 
@@ -91,6 +93,37 @@ const withdrawalOf = (name: string): string =>
 
 const forgetGiven = async ($: EngineInterface): Promise<void> => {
   await update($, given, () => ({}))
+  await update($, givenAfter, () => null)
+}
+
+const rowIdOf = (rows: readonly SessionMessage[]): string | null => rows[0]?.uuid ?? null
+
+const newestRowId = async ($: EngineInterface): Promise<string | null> => {
+  const rows = await $.session.messages({ last: 1 })
+
+  return Array.isArray(rows) ? rowIdOf(rows) : null
+}
+
+const oldestRowId = async ($: EngineInterface): Promise<string | null> => {
+  const rows = await $.session.messages({ last: MAX_ROWS })
+
+  return Array.isArray(rows) ? rowIdOf(rows) : null
+}
+
+/** `session.compact` can pass a mod by, so what the chat still holds is read from the chat. */
+const stillGiven = async ($: EngineInterface): Promise<Given> => {
+  const after = await read($, givenAfter)
+
+  if (after !== null && !Array.isArray(await $.session.messages({ after }))) {
+    await forgetGiven($)
+  }
+
+  return read($, given)
+}
+
+const rememberGiven = async ($: EngineInterface, now: Given, rowBefore: string | null): Promise<void> => {
+  await update($, given, () => now)
+  await update($, givenAfter, after => (Object.keys(now).length === 0 ? null : (after ?? rowBefore)))
 }
 
 const toggleLabelOf = (base: KnowledgeBase, isIncluded: boolean): string =>
@@ -202,20 +235,26 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     await refresh($)
 
+    if (Object.keys(await read($, given)).length > 0 && (await read($, givenAfter)) === null) {
+      const oldest = await oldestRowId($)
+      await update($, givenAfter, after => after ?? oldest)
+    }
+
     return next(e)
   })
 
   on('prompt.submit', async ($, e, next) => {
-    const { context, now } = chatContextOf(await refresh($), await read($, included), await read($, given))
+    const { context, now } = chatContextOf(await refresh($), await read($, included), await stillGiven($))
 
     if (context.length === 0) {
       return next(e)
     }
 
+    const rowBefore = await newestRowId($)
     const entered = await next({ ...e, context: [...(e.context ?? []), ...context] })
 
     if (entered.drop === undefined) {
-      await update($, given, () => now)
+      await rememberGiven($, now, rowBefore)
     }
 
     return entered
