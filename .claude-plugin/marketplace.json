@@ -1,0 +1,5 @@
+{
+  "name": "claude-knowledge-base",
+  "owner": { "name": "TSedlar" },
+  "plugins": [{ "name": "knowledge-bases", "source": "./" }]
+}
