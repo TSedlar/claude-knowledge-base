@@ -29,8 +29,6 @@ claude plugin install knowledge-bases --marketplace TSedlar/claude-knowledge-bas
 
 In the desktop app: **+** next to the prompt box, **Plugins**, **Add marketplace** with `TSedlar/claude-knowledge-base`, then **Add plugin**.
 
-While this repository is private, you need read access to it and a git credential for github.com on your computer (an SSH key, or `gh auth login` then `gh auth setup-git`).
-
 ## Use
 
 | To | Do |
@@ -139,3 +137,7 @@ claude --plugin-dir .
 claude plugin validate .
 claude plugin test .
 ```
+
+## License
+
+[MIT](LICENSE)
