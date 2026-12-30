@@ -5,6 +5,8 @@ import type { Given, KnowledgeBase, View } from '../types'
 import { CHECKER, checkForUpdates, isTracked, momentIn, registerAgents, reposIn } from './freshness'
 import type { Outcome } from './freshness'
 import { hasSection, indexOf, isIndexed, readSections } from './sections'
+import { blocksOf, COLUMN_GAP, columnWidths, fitsIn, FRAME_COLUMNS, inlineOf, plainOf } from './tables'
+import type { Table } from './tables'
 
 const PANE = 'knowledge-bases'
 const PANE_TITLE = 'Knowledge Bases'
@@ -17,7 +19,7 @@ const REMOVED_FOLDER = '.removed'
 const HISTORY_FOLDER = '.history'
 const DEFAULT_EDITOR = 'nano'
 const MAX_ROWS = 4096
-const MAX_DRAWN_CHARACTERS = 90_000
+const MAX_DRAWN_CHARACTERS = 97_000
 const EDITOR_CHROME_ROWS = 8
 const MIN_EDITOR_ROWS = 6
 const INCLUDED_CHIP = { mark: '●', color: '#ffffff', backgroundColor: '#1b7f45' } as const
@@ -567,6 +569,32 @@ export const register: Register = on => {
 
     const body = bodyOf(base.text)
     const isIncluded = slugs.includes(base.slug)
+    const drawn = body.slice(0, MAX_DRAWN_CHARACTERS)
+    const { bodyColumns } = e.props
+    const wideTable = (table: Table) => {
+      const widths = columnWidths(table, bodyColumns - FRAME_COLUMNS)
+      const rowOf = (cells: ReturnType<typeof Text>[]) => (
+        <Box flexDirection="row" columnGap={COLUMN_GAP}>
+          {cells.map((cell, column) => (
+            <Box width={widths[column] ?? 1} flexShrink={0}>
+              {cell}
+            </Box>
+          ))}
+        </Box>
+      )
+
+      return (
+        <Box flexDirection="column" rowGap={1} borderStyle="round" borderColor="promptBorder" paddingX={1}>
+          {rowOf(table.header.map(title => <Text bold color="suggestion">{plainOf(title)}</Text>))}
+          {table.rows.map(cells => rowOf(cells.map(cell => (cell === '' ? <Text> </Text> : <Markdown text={inlineOf(cell)} />))))}
+        </Box>
+      )
+    }
+    /** The terminal's Markdown sizes a table to the whole terminal, so one wider than the pane would break up. */
+    const text =
+      e.surface === 'terminal'
+        ? blocksOf(drawn).map(block => (block.kind === 'table' && !fitsIn(block, bodyColumns) ? wideTable(block) : <Markdown text={block.markdown} />))
+        : [<Markdown text={drawn} />]
     const missing = base.alwaysIncluded.filter(title => !hasSection(body, title))
 
     return (
@@ -590,7 +618,7 @@ export const register: Register = on => {
           </Box>
         )}
         {missing.length > 0 && <Text color="error">alwaysIncludeInContext names sections this file doesn't have: {missing.join(', ')}</Text>}
-        <Markdown text={body.slice(0, MAX_DRAWN_CHARACTERS) || '_Empty. Press Edit to write it._'} />
+        {body === '' ? <Text dimColor>Empty. Press Edit to write it.</Text> : text}
         {body.length > MAX_DRAWN_CHARACTERS && <Text dimColor>Cut short here. The rest is in {base.path}</Text>}
       </Box>
     )

@@ -338,6 +338,24 @@ test('the open base names an always included section it does not have', async ($
   await opened.unmount()
 })
 
+test('a table wider than the pane is drawn in columns that fit it, and only in the terminal', async ($, on) => {
+  const wide = `| For | Read |\n| --- | --- |\n| ${'Creating an order '.repeat(8)}| Orders |`
+  fakeDisk(on, { [PLATFORM]: `---\nname: New Platform\n---\n\n${wide}\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n` })
+  await start($)
+
+  for (const surface of SURFACES) {
+    const opened = await pane($, surface)
+    await opened.press({ key: 'list:new-platform' })
+    const isTerminal = surface === 'terminal'
+
+    expect((await opened.find({ type: 'Text', text: /^For$/ })) !== undefined).toBe(isTerminal)
+    expect((await opened.find({ type: 'Markdown', text: /^Orders$/ })) !== undefined).toBe(isTerminal)
+    expect(await opened.find({ type: 'Markdown', text: /\| A \| B \|/ })).toBeDefined()
+    await opened.press({ key: 'all' })
+    await opened.unmount()
+  }
+})
+
 test('reading a section never asks, unless a rule refuses it', async ($, on) => {
   fakeDisk(on, {})
   let decision: 'ask' | 'deny' = 'ask'
