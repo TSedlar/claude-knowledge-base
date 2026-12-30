@@ -279,7 +279,7 @@ const checkIncluded = async ($: EngineInterface): Promise<void> => {
         $.ui.toast(`${base.name} has new commits. Checking whether it needs an update.`)
       }
     } catch (error) {
-      $.ui.toast(`Could not check ${base.name} for new commits. ${oneLine(String(error))}`)
+      $.ui.toast(`Could not check ${base.name} for new commits. ${oneLine(error instanceof Error ? error.message : String(error))}`)
     }
   }
 }

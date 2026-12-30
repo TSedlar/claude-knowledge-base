@@ -376,13 +376,17 @@ const repository = (nameWithOwner: string, headlines: string[]) => ({
   defaultBranchRef: { target: { history: { totalCount: headlines.length, nodes: headlines.map((messageHeadline, index) => ({ oid: `sha${index}`, messageHeadline })) } } },
 })
 
-const fakeGitHub = (on: On, answer: Record<string, unknown>) => {
+type Answer = (query: string, call: number) => string
+
+const fakeGitHub = (on: On, answer: Record<string, unknown> | Answer) => {
   const seen = { queries: [] as string[], spawned: [] as string[], store: new Map<string, { value: unknown; version: number }>(), later: [] as (() => void)[] }
 
   on('process.run', (_, e) => {
-    seen.queries.push(e.argv.at(-1) ?? '')
+    const query = e.argv.at(-1) ?? ''
+    seen.queries.push(query)
+    const stdout = typeof answer === 'function' ? answer(query, seen.queries.length) : JSON.stringify({ data: answer })
 
-    return { value: { exitCode: 1, stdout: JSON.stringify({ data: answer }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('agent.spawn', (_, e) => {
     seen.spawned.push(JSON.stringify(e))
@@ -450,6 +454,59 @@ test('a check with no new commits starts no agent', async ($, on) => {
   expect(github.queries).toHaveLength(1)
   expect(github.spawned).toEqual([])
   await opened.unmount()
+  await row.unmount()
+})
+
+const ERROR_PAGE = '<!DOCTYPE html>\n<html><title>Unicorn!</title></html>'
+
+test('many repositories are asked for in small groups', async ($, on) => {
+  const repos = Array.from({ length: 23 }, (_, index) => `acme/repo-${index}`)
+  fakeDisk(on, { [PLATFORM]: `---\nname: New Platform\nlast_updated: 2026-12-30T00:00:00Z\nrepos: ${repos.join(', ')}\n---\n\n# Orders\n` })
+  const github = fakeGitHub(on, query => JSON.stringify({ data: query.includes('"repo-22"') ? { r0: repository('acme/repo-22', ['feat: last one']) } : {} }))
+  await start($)
+  const { row, opened } = await openPlatform($)
+
+  await opened.press({ key: 'check' })
+
+  expect(github.queries).toHaveLength(3)
+  expect(repos.every(repo => github.queries.filter(query => query.includes(`name: "${repo.split('/')[1]}"`)).length === 1)).toBe(true)
+  expect(github.spawned).toHaveLength(1)
+  expect(github.spawned[0]).toContain('- sha0 feat: last one')
+  await opened.unmount()
+  await row.unmount()
+})
+
+test('an error page from GitHub is asked for once more', async ($, on) => {
+  fakeDisk(on, { [PLATFORM]: TRACKED_TEXT('# Orders') })
+  const github = fakeGitHub(on, (_, call) => (call === 1 ? ERROR_PAGE : JSON.stringify({ data: { r0: repository('acme/orders', ['feat: change the limit']) } })))
+  await start($)
+  const { row, opened } = await openPlatform($)
+
+  await opened.press({ key: 'check' })
+
+  expect(github.queries).toHaveLength(2)
+  expect(github.spawned).toHaveLength(1)
+  await opened.unmount()
+  await row.unmount()
+})
+
+test('a check GitHub never answered is explained and tried again after an hour', async ($, on) => {
+  const toasts: string[] = []
+  fakeDisk(on, { [PLATFORM]: TRACKED_TEXT('# Orders') }, toasts)
+  contextsSeen(on)
+  fakeChat(on)
+  const github = fakeGitHub(on, () => ERROR_PAGE)
+  await start($)
+  const row = await band($, 'terminal')
+  await row.press({ key: 'toggle:new-platform' })
+
+  await submit($)
+  await settled(() => toasts.length === 1)
+
+  expect(toasts[0]).toContain('GitHub did not answer')
+  expect(toasts[0]).not.toContain('JSON')
+  expect(github.spawned).toEqual([])
+  expect(github.store.get('checked:new-platform')?.value).toBe(NOW - 23 * 60 * 60 * 1000)
   await row.unmount()
 })
 

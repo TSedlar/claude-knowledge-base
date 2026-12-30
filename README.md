@@ -106,6 +106,7 @@ Both work in the background and a toast tells you the result. If the text change
 - **Check for updates**, in the open knowledge base, checks right away.
 - The file as it was is kept in `bases/.history/`.
 - It needs the [GitHub CLI](https://cli.github.com), signed in with access to the repositories.
+- If GitHub doesn't answer, a toast says so and the mod tries again after an hour.
 - A knowledge base covering many busy repositories can start a Sonnet run every day you use it. Leave out `repos` to turn checking off.
 
 ## Files
