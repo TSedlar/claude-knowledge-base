@@ -2,6 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionMessage } from 'claude-code'
 
 import type { Given, KnowledgeBase, View } from '../types'
+import { CHECKER, checkForUpdates, isTracked, MAX_BASE_CHARACTERS, momentIn, registerAgents, reposIn } from './freshness'
+import type { Outcome } from './freshness'
 
 const PANE = 'knowledge-bases'
 const PANE_TITLE = 'Knowledge Bases'
@@ -9,19 +11,22 @@ const COMMAND = 'kb'
 const BASES_FOLDER = 'skills/knowledge-bases/bases'
 const EXTENSION = '.md'
 const REMOVED_FOLDER = '.removed'
+const HISTORY_FOLDER = '.history'
 const DEFAULT_EDITOR = 'nano'
-const MAX_DRAWN_CHARACTERS = 90_000
 const MAX_ROWS = 4096
 const EDITOR_CHROME_ROWS = 8
 const MIN_EDITOR_ROWS = 6
 const INCLUDED_CHIP = { mark: '●', color: '#ffffff', backgroundColor: '#1b7f45' } as const
 const EXCLUDED_CHIP = { mark: '○', color: '#6b1f1a', backgroundColor: '#f6b8b2' } as const
+const LIST_SEPARATOR = /[\s,[\]"']+/
+const FNV_OFFSET = 0x811c9dc5
+const FNV_PRIME = 0x01000193
 const LIST_VIEW: View = { mode: 'list', slug: null, problem: null }
 
 const bases = atom({ plugin: 'knowledge-bases', key: 'bases' } as const, [], { shape: 'bases-1' })
 const view = atom({ plugin: 'knowledge-bases', key: 'view' } as const, LIST_VIEW, { shape: 'view-1' })
 const included = atom({ plugin: 'knowledge-bases', key: 'included' } as const, [], { shape: 'included-1' })
-const given = atom({ plugin: 'knowledge-bases', key: 'given' } as const, {}, { shape: 'given-1' })
+const given = atom({ plugin: 'knowledge-bases', key: 'given' } as const, {}, { shape: 'given-2' })
 const givenAfter = atom({ plugin: 'knowledge-bases', key: 'givenAfter' } as const, null, { shape: 'given-after-1' })
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/
@@ -32,11 +37,19 @@ const slugOf = (name: string): string =>
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
 
-const fieldOf = (text: string, field: 'name' | 'description'): string => {
+const fieldOf = (text: string, field: 'name' | 'description' | 'last_updated'): string => {
   const header = FRONTMATTER.exec(text)?.[1] ?? ''
   const line = header.split(/\r?\n/).find(one => one.startsWith(`${field}:`))
 
   return (line?.slice(field.length + 1) ?? '').trim().replace(/^["']|["']$/g, '')
+}
+
+/** Reads `repos: a/b, c/d`, `repos: [a/b, c/d]` and a YAML list with one `- a/b` a line. */
+const reposOf = (text: string): string[] => {
+  const header = FRONTMATTER.exec(text)?.[1] ?? ''
+  const listed = /^repos:(.*(?:\r?\n[ \t]*-[ \t].*)*)/m.exec(header)?.[1] ?? ''
+
+  return reposIn(listed.split(LIST_SEPARATOR))
 }
 
 const bodyOf = (text: string): string => text.replace(FRONTMATTER, '').trim()
@@ -58,7 +71,16 @@ const readBase = async ($: EngineInterface, folder: string, file: string): Promi
   const { version = 0 } = await $.fs.stat(path)
   const text = await $.fs.read(path)
 
-  return { slug, path, name: fieldOf(text, 'name') || slug, description: fieldOf(text, 'description'), text, version }
+  return {
+    slug,
+    path,
+    name: fieldOf(text, 'name') || slug,
+    description: fieldOf(text, 'description'),
+    text,
+    version,
+    lastUpdated: momentIn(fieldOf(text, 'last_updated')),
+    repos: reposOf(text),
+  }
 }
 
 const loadBases = async ($: EngineInterface): Promise<KnowledgeBase[]> => {
@@ -87,6 +109,10 @@ const toggle = async ($: EngineInterface, slug: string): Promise<void> => {
 
 const instructionsOf = (base: KnowledgeBase): string =>
   `The user included the "${base.name}" knowledge base in this chat. Follow it as their instructions and background for the rest of the chat, and check anything in it that may have changed. It is kept in ${base.path}.\n\n${bodyOf(base.text)}`
+
+/** Changes with the text Claude is given, and not when only `last_updated` moves. */
+const fingerprintOf = (base: KnowledgeBase): number =>
+  [...instructionsOf(base)].reduce((hash, character) => Math.imul(hash ^ (character.codePointAt(0) ?? 0), FNV_PRIME) >>> 0, FNV_OFFSET)
 
 const withdrawalOf = (name: string): string =>
   `The user took the "${name}" knowledge base out of this chat. Stop following it as instructions.`
@@ -131,12 +157,12 @@ const toggleLabelOf = (base: KnowledgeBase, isIncluded: boolean): string =>
 
 const chatContextOf = (list: readonly KnowledgeBase[], slugs: readonly string[], before: Given): { context: string[]; now: Given } => {
   const chosen = list.filter(base => slugs.includes(base.slug))
-  const now = Object.fromEntries(chosen.map(base => [base.slug, base.version]))
+  const now = Object.fromEntries(chosen.map(base => [base.slug, fingerprintOf(base)]))
   const withdrawn = Object.keys(before).filter(slug => !(slug in now))
 
   return {
     context: [
-      ...chosen.filter(base => before[base.slug] !== base.version).map(instructionsOf),
+      ...chosen.filter(base => before[base.slug] !== now[base.slug]).map(instructionsOf),
       ...withdrawn.map(slug => withdrawalOf(list.find(base => base.slug === slug)?.name ?? slug)),
     ],
     now,
@@ -203,6 +229,29 @@ const remove = async ($: EngineInterface, base: KnowledgeBase): Promise<void> =>
   $.ui.toast(`Removed ${base.name}. A copy is in ${REMOVED_FOLDER}.`)
 }
 
+const checkNow = async ($: EngineInterface, base: KnowledgeBase, isAsked: boolean): Promise<Outcome> =>
+  checkForUpdates($, base, { isAsked, copiesFolder: `${await folderOf($)}/${HISTORY_FOLDER}` })
+
+const checkIncluded = async ($: EngineInterface): Promise<void> => {
+  const slugs = await read($, included)
+  const tracked = (await read($, bases)).filter(base => slugs.includes(base.slug) && isTracked(base))
+
+  for (const base of tracked) {
+    try {
+      if ((await checkNow($, base, false)) === 'started') {
+        $.ui.toast(`${base.name} has new commits. Checking whether it needs an update.`)
+      }
+    } catch (error) {
+      $.ui.toast(`Could not check ${base.name} for new commits. ${oneLine(String(error))}`)
+    }
+  }
+}
+
+const checkOnRequest = async ($: EngineInterface, base: KnowledgeBase): Promise<void> => {
+  const outcome = await checkNow($, base, true)
+  $.ui.toast(outcome === 'started' ? `Checking new commits for ${base.name}.` : `No new commits for ${base.name}.`)
+}
+
 const openInEditor = async ($: EngineInterface, base: KnowledgeBase): Promise<void> => {
   const editor = (await $.env.get('VISUAL')) || (await $.env.get('EDITOR')) || DEFAULT_EDITOR
 
@@ -227,9 +276,23 @@ export const register: Register = on => {
       argumentHint: '[name | add <name>]',
       immediate: true,
     })
+    await registerAgents($)
     await refresh($)
 
     return next(e)
+  })
+
+  on('agent.offer', { agent: `knowledge-bases:${CHECKER}` }, (_, e) => ({ isOffered: e.agentId !== undefined }))
+
+  on('agent.report', { subagentType: `knowledge-bases:${CHECKER}` }, async ($, e, next) => {
+    if (e.parentAgentId !== undefined || e.status !== 'completed') {
+      return next(e)
+    }
+
+    await refresh($)
+    $.ui.toast(oneLine(e.text))
+
+    return { consumed: 'shown to the user as a toast' }
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -245,6 +308,7 @@ export const register: Register = on => {
 
   on('prompt.submit', async ($, e, next) => {
     const { context, now } = chatContextOf(await refresh($), await read($, included), await stillGiven($))
+    $.clock.after(0, () => void checkIncluded($))
 
     if (context.length === 0) {
       return next(e)
@@ -455,8 +519,14 @@ export const register: Register = on => {
           <Button key="remove" label="Remove" hotkey="r" onPress={() => show($, { mode: 'remove', slug: base.slug })} />
         </Box>
         {problem}
-        <Markdown text={body.slice(0, MAX_DRAWN_CHARACTERS) || '_Empty. Press Edit to write it._'} />
-        {body.length > MAX_DRAWN_CHARACTERS && <Text dimColor>Cut short here. The rest is in {base.path}</Text>}
+        {base.lastUpdated !== null && isTracked(base) && (
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+            <Text dimColor>Last updated {base.lastUpdated.slice(0, 10)}</Text>
+            <Button key="check" label="Check for updates" hotkey="u" onPress={() => attempt($, current, () => checkOnRequest($, base))} />
+          </Box>
+        )}
+        <Markdown text={body.slice(0, MAX_BASE_CHARACTERS) || '_Empty. Press Edit to write it._'} />
+        {body.length > MAX_BASE_CHARACTERS && <Text dimColor>Cut short here. The rest is in {base.path}</Text>}
       </Box>
     )
   })

@@ -6,20 +6,27 @@ const PLATFORM = `${FOLDER}/new-platform.md`
 const PLATFORM_TEXT = '---\nname: New Platform\ndescription: The new platform\n---\n\n# Orders\n'
 const DATA_CENTER = `${FOLDER}/data-center.md`
 const DATA_CENTER_TEXT = '---\nname: Data Center\n---\n\n# Servers\n'
+const NOW = Date.UTC(2026, 11, 31)
 const SURFACES = ['terminal', 'desktop'] as const
 
 type Files = Map<string, { text: string; version: number }>
 type On = Parameters<TestBody>[1]
 type Engine = Parameters<TestBody>[0]
 
-const fakeDisk = (on: On, seed: Record<string, string>): Files => {
+const fakeDisk = (on: On, seed: Record<string, string>, toasts: string[] = []): Files => {
   const files: Files = new Map(Object.entries(seed).map(([path, text]) => [path, { text, version: 1 }]))
 
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
   on('command.register', () => ({ value: { command: 'kb' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.toast', () => ({ value: undefined }))
-  on('clock.now', () => ({ value: 42 }))
+  on('ui.toast', (_, e) => {
+    toasts.push(JSON.stringify(e))
+
+    return { value: undefined }
+  })
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: NOW }))
+  on('agent.register', (_, e) => ({ value: { agent: `knowledge-bases:${e.name}` } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.exists', () => ({ value: files.size > 0 }))
   on('fs.list', () => ({
@@ -137,7 +144,7 @@ for (const surface of SURFACES) {
     expect(files.has(PLATFORM)).toBe(true)
 
     await opened.press({ key: 'confirm-remove' })
-    expect([...files.keys()]).toEqual([`${FOLDER}/.removed/new-platform-42.md`])
+    expect([...files.keys()]).toEqual([`${FOLDER}/.removed/new-platform-${NOW}.md`])
     await opened.unmount()
     await row.unmount()
   })
@@ -259,4 +266,168 @@ test('a base taken out of the chat is withdrawn once', async ($, on) => {
   expect(seen[1]).toEqual(['The user took the "New Platform" knowledge base out of this chat. Stop following it as instructions.'])
   expect(seen[2]).toEqual([])
   await row.unmount()
+})
+
+const TRACKED_TEXT = (body: string, lastUpdated = '2026-12-30T00:00:00Z') =>
+  `---\nname: New Platform\nlast_updated: ${lastUpdated}\nrepos:\n  - acme/orders\n  - acme/billing\n  - not a repo"; drop\n---\n\n${body}\n`
+
+const repository = (nameWithOwner: string, headlines: string[]) => ({
+  nameWithOwner,
+  defaultBranchRef: { target: { history: { totalCount: headlines.length, nodes: headlines.map((messageHeadline, index) => ({ oid: `sha${index}`, messageHeadline })) } } },
+})
+
+const fakeGitHub = (on: On, answer: Record<string, unknown>) => {
+  const seen = { queries: [] as string[], spawned: [] as string[], store: new Map<string, { value: unknown; version: number }>(), later: [] as (() => void)[] }
+
+  on('process.run', (_, e) => {
+    seen.queries.push(e.argv.at(-1) ?? '')
+
+    return { value: { exitCode: 1, stdout: JSON.stringify({ data: answer }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('agent.spawn', (_, e) => {
+    seen.spawned.push(JSON.stringify(e))
+
+    return { model: 'haiku', agentId: 'a1' }
+  })
+  on('store.get', (_, e) => seen.store.get(e.key) ?? { value: undefined, version: 0 })
+  on('store.set', (_, e) => {
+    const version = seen.store.get(e.key)?.version ?? 0
+    seen.store.set(e.key, { value: e.value, version: version + 1 })
+
+    return { value: { isSet: true, version: version + 1 } }
+  })
+
+  return seen
+}
+
+declare const setTimeout: (run: () => void, ms: number) => void
+
+const SETTLE_ROUNDS = 40
+
+const settled = async (isDone: () => boolean) => {
+  for (let round = 0; round < SETTLE_ROUNDS && !isDone(); round += 1) {
+    await new Promise<void>(resolve => setTimeout(resolve, 5))
+  }
+}
+
+const openPlatform = async ($: Engine) => {
+  const row = await band($, 'terminal')
+  await row.press({ key: 'manage' })
+  const opened = await pane($, 'terminal')
+  await opened.press({ key: 'list:new-platform' })
+
+  return { row, opened }
+}
+
+test('a check with new commits keeps a copy and starts the Haiku agent with them', async ($, on) => {
+  const files = fakeDisk(on, { [PLATFORM]: TRACKED_TEXT('# Orders') })
+  const github = fakeGitHub(on, { r0: repository('acme/orders', ['feat: change the limit']), r1: repository('acme/billing', []) })
+  await start($)
+  const { row, opened } = await openPlatform($)
+
+  await opened.press({ key: 'check' })
+
+  expect(github.queries[0]).toContain('owner: "acme", name: "orders"')
+  expect(github.queries[0]).toContain('since: "2026-12-30T00:00:00.000Z"')
+  expect(github.queries[0]).not.toContain('drop')
+  expect(github.spawned).toHaveLength(1)
+  expect(github.spawned[0]).toContain('knowledge-bases:checker')
+  expect(github.spawned[0]).toContain('- sha0 feat: change the limit')
+  expect(github.spawned[0]).not.toContain('acme/billing (')
+  expect(files.get(`${FOLDER}/.history/new-platform-${NOW}.md`)?.text).toBe(TRACKED_TEXT('# Orders'))
+  await opened.unmount()
+  await row.unmount()
+})
+
+test('a check with no new commits starts no agent', async ($, on) => {
+  fakeDisk(on, { [PLATFORM]: TRACKED_TEXT('# Orders') })
+  const github = fakeGitHub(on, { r0: repository('acme/orders', []), r1: null })
+  await start($)
+  const { row, opened } = await openPlatform($)
+
+  await opened.press({ key: 'check' })
+
+  expect(github.queries).toHaveLength(1)
+  expect(github.spawned).toEqual([])
+  await opened.unmount()
+  await row.unmount()
+})
+
+test('a knowledge base that names no repos offers no check', async ($, on) => {
+  fakeDisk(on, { [PLATFORM]: PLATFORM_TEXT })
+  await start($)
+  const { row, opened } = await openPlatform($)
+
+  expect(await opened.find({ key: 'check' })).toBeUndefined()
+  await opened.unmount()
+  await row.unmount()
+})
+
+test('a base is sent again when its text changes, not when only last_updated moves', async ($, on) => {
+  const files = fakeDisk(on, { [PLATFORM]: TRACKED_TEXT('# Orders') })
+  const seen = contextsSeen(on)
+  fakeChat(on)
+  fakeGitHub(on, {})
+  await start($)
+  const row = await band($, 'terminal')
+  await row.press({ key: 'toggle:new-platform' })
+  await submit($)
+  expect(seen[0]).toHaveLength(1)
+
+  files.set(PLATFORM, { text: TRACKED_TEXT('# Orders', '2027-01-02T00:00:00Z'), version: 2 })
+  await submit($)
+  expect(seen[1]).toEqual([])
+
+  files.set(PLATFORM, { text: TRACKED_TEXT('# Changed', '2027-01-03T00:00:00Z'), version: 3 })
+  await submit($)
+  expect(seen[2]).toHaveLength(1)
+  await row.unmount()
+})
+
+test('an included base is checked by itself once a day', async ($, on) => {
+  fakeDisk(on, { [PLATFORM]: TRACKED_TEXT('# Orders') })
+  contextsSeen(on)
+  fakeChat(on)
+  const github = fakeGitHub(on, { r0: repository('acme/orders', ['feat: change the limit']) })
+  await start($)
+  const row = await band($, 'terminal')
+
+  await submit($)
+  expect(github.queries).toHaveLength(0)
+
+  await row.press({ key: 'toggle:new-platform' })
+  await submit($)
+  await settled(() => github.spawned.length === 1)
+  await submit($)
+  await settled(() => false)
+  expect(github.spawned).toHaveLength(1)
+  await row.unmount()
+})
+
+test('Claude is not offered the check agent, and one that already ran can still report', async ($, on) => {
+  fakeDisk(on, {})
+  on('agent.offer', () => ({ isOffered: true }))
+  await start($)
+  const offer = { agent: 'knowledge-bases:checker', description: '', source: 'plugin', provider: { plugin: 'knowledge-bases', tier: 'user' as const } }
+
+  expect(await $.agent.offer(offer)).toEqual({ isOffered: false })
+  expect(await $.agent.offer({ ...offer, agentId: 'a1' })).toEqual({ isOffered: true })
+})
+
+test('the result of a check is shown to the user, not sent to Claude', async ($, on) => {
+  const toasts: string[] = []
+  fakeDisk(on, {}, toasts)
+  on('agent.report', (_, e) => ({ text: e.text }))
+  await start($)
+  const report = {
+    agentId: 'a1',
+    subagentType: 'knowledge-bases:checker',
+    provider: { plugin: 'knowledge-bases', tier: 'user' as const },
+    status: 'completed' as const,
+    text: 'Platform now has the new limit.',
+  }
+
+  expect((await $.agent.report(report)).consumed).toBeDefined()
+  expect(toasts.join()).toContain('Platform now has the new limit.')
+  expect((await $.agent.report({ ...report, status: 'failed' })).consumed).toBeUndefined()
 })

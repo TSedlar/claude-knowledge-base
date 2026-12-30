@@ -5,6 +5,10 @@ export type KnowledgeBase = {
   description: string
   text: string
   version: number
+  /** The moment its code was last read, ISO 8601. Null when the file names none. */
+  lastUpdated: string | null
+  /** The GitHub repositories it describes, as `owner/name`. */
+  repos: string[]
 }
 
 export type View = {
@@ -13,7 +17,7 @@ export type View = {
   problem: string | null
 }
 
-/** The version of each knowledge base Claude was given in this chat, by slug. */
+/** A fingerprint of the text Claude was given of each knowledge base in this chat, by slug. */
 export type Given = Record<string, number>
 
 declare module 'claude-code' {
